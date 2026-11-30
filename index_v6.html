@@ -7183,10 +7183,13 @@ async function factCheckFindings(text){
   const sentences = text.split(/(?<=[。！？!?；;\n])/).map(x => x.trim()).filter(Boolean);
   sentences.forEach(sn => {
     const val = _pctOf(sn), pop = _popOf(sn); if(val === null || !pop) return;
-    const same = facts.filter(f => f.pop === pop); if(!same.length) return;
+    // 只拿「這一句提到的主題」的數據比對，避免碰巧接近別的主題數字而誤判為相符
+    const all = [...DEMO_BASE_TOPICS, ...(window.DEMO_TOPIC_INDEX || [])];
+    const inSn = new Set(topics.filter(t => { const e = all.find(x => x.name === t); return e && [e.name, ...(e.aliases || [])].some(w => w && w.length >= 2 && sn.includes(w)); }));
+    const same = facts.filter(f => f.pop === pop && (!inSn.size || inSn.has(f.topic))); if(!same.length) return;
     checked++;
     if(same.some(f => Math.abs(f.val - val) / f.val <= 0.25)) return;   // 與官方數據相符
-    const ref = same[0], other = facts.find(f => f.pop !== pop && Math.abs(f.val - val) / f.val <= 0.15);
+    const ref = same[0], other = facts.find(f => f.pop !== pop && f.topic === ref.topic && Math.abs(f.val - val) / f.val <= 0.15);
     const per = ref.val > 0 ? Math.round(100 / ref.val) : null;
     out.push({
       passage_id:'P1', flagged_text: sn.length <= 60 ? sn : sn.slice(0, 60),
@@ -7294,8 +7297,7 @@ async function runReview(){
       try{
         const fc = await factCheckFindings(reviewText);
         if(fc.findings.length){
-          const seenF = new Set(demo.findings.map(f => f.flagged_text));
-          demo.findings = [...fc.findings.filter(f => !seenF.has(f.flagged_text)), ...demo.findings.filter(f => !(f.issue_subcategory === 'proportion_needs_period_context' && fc.findings.some(x => x.flagged_text === f.flagged_text)))];
+          demo.findings = [...fc.findings, ...demo.findings.filter(f => !(f.issue_subcategory === 'proportion_needs_period_context' && fc.findings.some(x => x.flagged_text === f.flagged_text)))];
           demo.findings.forEach((f, i) => f.finding_id = 'F' + (i + 1));
           demo.overall_status = 'needs_human_review';
           demo.summary = `基本檢查找到 ${demo.findings.length} 個值得確認的地方，其中 ${fc.findings.length} 個數據與平台官方資料不符；這是規則與資料比對，不判斷醫學內容是否正確。`;
