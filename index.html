@@ -6817,17 +6817,45 @@ async function pdfToText(base64){
   const pdf = await lib.getDocument({data: buf}).promise; const pages = [];
   const multi = pdf.numPages > 1;
   for(let p=1; p<=Math.min(pdf.numPages, 30); p++){
-    const tc = await (await pdf.getPage(p)).getTextContent();
-    const paras = pdfItemsToParagraphs(tc.items.filter(it => it.str && it.str.trim()));
+    const page = await pdf.getPage(p), tc = await page.getTextContent();
+    const paras = pdfPageToParagraphs(tc.items.filter(it => it.str && it.str.trim()), page.view[2] - page.view[0]);
     if(paras.length) pages.push((multi ? `【第 ${p} 頁】\n` : '') + paras.join('\n'));
   }
   return pages.join('\n\n').trim();
 }
 /* PDF 文字依座標重組：同一高度＝同一行；行距明顯變大、上一行以句號結尾或很短＝新段落。
    避免整頁文字黏成一大塊，審閱時好讀、標示也落在正確段落。 */
+/* 一頁 PDF → 段落：先去掉疊印重複的字（外框、陰影效果會把同一段字畫好幾次），
+   再找出直向空白帶切成欄（跨頁拼版、雙欄排版），各欄由左到右依序重組，避免左右兩欄的字被併成同一行。 */
+function pdfPageToParagraphs(items, pageW){
+  const seen = new Set();
+  const its = items.map(it => ({s: it.str, x: it.transform[4], y: it.transform[5], h: Math.abs(it.transform[3]) || it.height || 10, w: it.width || 0}))
+    .filter(it => { const k = it.s + '|' + Math.round(it.x / 3) + '|' + Math.round(it.y / 3); if(seen.has(k)) return false; seen.add(k); return true; });
+  // 同一段字疊印但位置略有偏移（陰影）：同字串、相距 6pt 內只留一個
+  const dedup = [];
+  its.forEach(it => { if(it.s.length >= 4 && dedup.some(d => d.s === it.s && Math.abs(d.x - it.x) < 6 && Math.abs(d.y - it.y) < 6)) return; dedup.push(it); });
+  const cols = pdfSplitColumns(dedup, pageW);
+  return cols.flatMap(c => pdfItemsToParagraphs(c));
+}
+function pdfSplitColumns(items, pageW, depth = 0){
+  if(items.length < 8 || !pageW || depth >= 2) return [items];   // 最多切兩層（跨頁拼版 → 各頁雙欄），避免把表格欄位拆散
+  // x 方向的文字覆蓋率；在頁面中段 25%–75% 找最寬的空白帶當欄界
+  const N = 200, cover = new Array(N).fill(0), toB = x => Math.max(0, Math.min(N - 1, Math.floor(x / pageW * N)));
+  items.forEach(it => { for(let b = toB(it.x); b <= toB(it.x + Math.max(it.w, 1)); b++) cover[b]++; });
+  let best = null, run = null;
+  for(let b = Math.floor(N * 0.25); b <= Math.floor(N * 0.75); b++){
+    if(cover[b] === 0){ run = run || {s: b}; run.e = b; if(!best || run.e - run.s > best.e - best.s) best = {...run}; }
+    else run = null;
+  }
+  if(!best || best.e - best.s + 1 < 2) return [items];   // 沒有明顯欄間空白：單欄
+  const cut = (best.s + best.e + 1) / 2 / N * pageW;
+  const L = items.filter(it => it.x + it.w / 2 < cut), R = items.filter(it => it.x + it.w / 2 >= cut);
+  if(Math.min(L.length, R.length) < Math.max(3, items.length * 0.15)) return [items];
+  return [...pdfSplitColumns(L, cut, depth + 1), ...pdfSplitColumns(R.map(it => ({...it, x: it.x - cut})), pageW - cut, depth + 1)];
+}
 function pdfItemsToParagraphs(items){
   const lines = [];
-  items.map(it => ({s: it.str, x: it.transform[4], y: it.transform[5], h: Math.abs(it.transform[3]) || it.height || 10, w: it.width || 0}))
+  items.map(it => it.transform ? ({s: it.str, x: it.transform[4], y: it.transform[5], h: Math.abs(it.transform[3]) || it.height || 10, w: it.width || 0}) : it)
     .sort((a, b) => b.y - a.y || a.x - b.x)
     .forEach(it => {
       const ln = lines.find(l => Math.abs(l.y - it.y) <= Math.max(2, it.h * 0.4));
@@ -6836,16 +6864,24 @@ function pdfItemsToParagraphs(items){
   lines.sort((a, b) => b.y - a.y);
   const textOf = l => { l.items.sort((a, b) => a.x - b.x); let t = '', end = null;
     l.items.forEach(it => { if(end !== null && it.x - end > it.h * 0.6 && /[A-Za-z0-9]$/.test(t) && /^[A-Za-z0-9]/.test(it.s)) t += ' '; t += it.s; end = it.x + it.w; });
-    return t.replace(/\s+/g, ' ').trim(); };
-  const out = []; let cur = '', prev = null, maxLen = 0;
+    t = t.replace(/\s+/g, ' ').trim();
+    // 特殊字型沒有對應文字時會變成一串罕用符號／部首（例：⻟㋻徫➎）：連續 3 字以上且多數是這類字元就拿掉
+    t = t.replace(/[⌀-⏿✀-➿⺀-⿟㈀-㏿㐀-䶿-①-⓿开-忿]{3,}/g, m => {
+      const odd = [...m].filter(ch => !/[开-忿①-⑳]/.test(ch)).length; return odd >= m.length / 2 ? '' : m; });
+    const half = t.length / 2;   // 疊印造成整行重複（例：「目錄目錄」）
+    if(t.length >= 4 && t.length % 2 === 0 && t.slice(0, half) === t.slice(half)) t = t.slice(0, half);
+    return t.trim(); };
+  const out = []; let cur = '', prev = null;
   const texts = lines.map(l => ({l, t: textOf(l)})).filter(o => o.t);
-  texts.forEach(o => { maxLen = Math.max(maxLen, o.t.length); });
+  // 一般行長用中位數估計（不能用最長行，否則整段被標成「短行」而斷開）
+  const lens = texts.map(o => o.t.length).filter(n => n >= 8).sort((a, b) => a - b);
+  const maxLen = lens.length ? lens[Math.floor(lens.length * 0.6)] : 0;
   texts.forEach(({l, t}) => {
     const gap = prev ? prev.y - l.y : 0;
-    const newPara = !prev || gap > Math.max(prev.h, l.h) * 1.8 || /[。！？!?：:」]$/.test(cur) || (cur && cur.length < maxLen * 0.6) || /^[•●・\-–‧■□◆\d]+[.、)）]?\s/.test(t);
+    const newPara = !prev || gap > Math.max(prev.h, l.h) * 1.8 || /[。！？!?：:」]$/.test(cur) || (cur && prev && prev._len < maxLen * 0.75) || /^[•●・\-–‧■□◆\d]+[.、)）]?\s/.test(t);
     if(newPara && cur){ out.push(cur); cur = ''; }
     cur += (cur && /[A-Za-z0-9]$/.test(cur) && /^[A-Za-z0-9]/.test(t) ? ' ' : '') + t;
-    prev = l;
+    prev = l; prev._len = t.length;
   });
   if(cur) out.push(cur);
   return out;
@@ -6873,7 +6909,7 @@ async function docxToText(base64){
 const REVIEW_LEXICON = {
   // 6 用詞與術語：首次出現需要白話說明的醫學術語（後面 15 字內沒有括號或「也就是／即」就提醒）
   jargon: ['糖化血色素','HbA1c','eGFR','腎絲球過濾率','骨質密度T值','T值','LDL','HDL','三酸甘油酯','收縮壓','舒張壓','BMI','心房顫動','動脈粥狀硬化',
-           '胰島素阻抗','幽門螺旋桿菌','偽陽性','偽陰性','敏感度','特異度','相對風險','勝算比','盛行率','發生率','標準化死亡率','預後','緩解','轉移','原位癌','分期','切片','標靶藥物','免疫療法'],
+           '胰島素阻抗','幽門螺旋桿菌','偽陽性','偽陰性','敏感度','特異度','相對風險','勝算比','盛行率','發生率','標準化死亡率','預後','緩解','轉移','原位癌','癌症分期','切片','標靶藥物','免疫療法'],
   // 9 品牌語調：網路用語與內部用語
   slang: ['超扯','很瞎','傻眼','暴風','狂推','必看','神器','懶人包','快筆記','99%的人都不知道','醫生不說','不藏私','嚇壞','驚呆','秒懂'],
   internal: ['保戶關懷','業務員','招攬','增員','業績','KPI','保單轉換','加保','保額不足'],
@@ -6888,6 +6924,7 @@ const REVIEW_RULES = [
    why:'把單一食物或補充品與預防、治療效果直接連結，可能構成療效宣稱。'},
   {cat:'MEDICAL_INTERPRETATION', sub:'causal_overstatement', sev:'medium', act:'soften',
    re:/(?:就會|一定會|必定|註定)(?:得|罹患|致癌|中風|失智|死)|(?:導致|造成)[^。！？\n]{0,6}(?:癌症|失智|中風)的(?:元凶|主因)/,
+   test:sn => !/(?:不代表|不一定|未必|並非|不會|不等於)[^，。]{0,4}(?:就會|一定會|必定|註定)/.test(sn),
    why:'因果關係說得太滿；多數健康風險是「增加機率」而不是「一定會」。'},
   // 5 風險溝通與適用範圍
   {cat:'RISK_COMMUNICATION_SCOPE', sub:'superlative_claim', sev:'medium', act:'soften',
@@ -6954,6 +6991,10 @@ function ruleReview(text, docType){
       uncertainty_note:'規則比對結果，未判斷上下文；請人工確認是否確實有問題。', suggested_revision:null}, r.extra||{}, extra||{}));
   };
   const sentences = text.split(/(?<=[。！？!?；;\n])/).map(x => x.trim()).filter(Boolean);
+  // 多頁 PDF：每頁各自判斷有沒有「資料來源」；單頁文件就看整份
+  const pageOf = sn => { const i = text.indexOf(sn); const head = text.lastIndexOf('【第 ', i); const next = text.indexOf('【第 ', i + 1); return text.slice(Math.max(0, head), next < 0 ? text.length : next); };
+  const pageHasSource = sn => /資料來源|來源[:：]|出處/.test(pageOf(sn));
+  const isLabel = sn => sn.replace(/[\s%％!！.．\d倍萬人年歲≥≦~～\-–]/g, '').length < 4;   // 圖表數值標籤
   const isCard = docType === '健康圖卡' || docType === '商品DM';
 
   // 2–5、9：句子層級的用語規則
@@ -6966,6 +7007,7 @@ function ruleReview(text, docType){
   sentences.forEach(sn => {
     for(const m of sn.matchAll(/(\d+(?:\.\d+)?)\s*(?:%|％)/g)) if(+m[1] > 100 && !/成長|增加|上升|提高|倍/.test(sn))
       add(cut(sn), {cat:'DATA_FACTUAL_ACCURACY', sub:'percentage_over_100', sev:'medium', act:'confirm', why:'百分比超過 100%，請確認數字或描述方式（例如是否為成長率）。'}, {verification_needed:'yes', verification_target:'此百分比的正確數值與計算基準。'});
+    if(isLabel(sn)) return;
     if(/近?\s*[一二三四五六七八九\d]\s*成|\d+(?:\.\d+)?\s*(?:%|％)|每\s*\d+\s*人(?:就有|中有)/.test(sn)
        && !/(?:19|20)\d{2}|\d{2,3}\s*年/.test(sn) && !/\d+\s*歲|成年人|成人|長者|兒童|孕婦|男性|女性|國人|民眾|患者|病人|族群|學童|青少年/.test(sn))
       add(cut(sn), {cat:'DATA_FACTUAL_ACCURACY', sub:'proportion_needs_period_context', sev:'low', act:'clarify', why:'比例沒有說明統計年份與對象，讀者無法判斷適用範圍。'}, {verification_needed:'yes', verification_target:'此比例的統計年份與對象（年齡、族群）。'});
@@ -6974,7 +7016,7 @@ function ruleReview(text, docType){
   // 3 來源與證據：數字沒附來源（同句與前後句都沒有來源線索）
   sentences.forEach((sn, i) => {
     if(!/\d+(?:\.\d+)?\s*(?:%|％|倍|萬人|人次|分之)/.test(sn)) return;
-    if(_SRC_HINT.test([sentences[i-1]||'', sn, sentences[i+1]||''].join(''))) return;
+    if(_SRC_HINT.test([sentences[i-1]||'', sn, sentences[i+1]||''].join('')) || pageHasSource(sn)) return;
     add(cut(sn), {cat:'SOURCE_EVIDENCE', sub:'statistic_without_source', sev:'medium', act:'confirm', why:'這句有統計數字，但前後沒有看到出處與年份，讀者與審閱者無法查證。'}, {verification_needed:'yes', verification_target:'此數字的官方出處、發布單位與統計年份。'});
   });
   // 3 來源與證據：圖卡／DM 有數字但整份沒有「資料來源」
@@ -6998,7 +7040,7 @@ function ruleReview(text, docType){
   const abbr = new Set(), okAbbr = /^(?:AI|PDF|APP|QR|DNA|OK|COVID|WHO|CT|MRI|X)$/;
   for(const m of text.matchAll(/(?<![A-Za-z])[A-Z][A-Za-z0-9]{1,5}(?![A-Za-z])/g)){
     const a = m[0]; if(!/[A-Z].*[A-Z]|^[A-Z]{2,}/.test(a) || abbr.has(a) || okAbbr.test(a) || abbr.size >= 3) continue; abbr.add(a);
-    if(explained(m.index, a.length)) continue;
+    if(explained(m.index, a.length) || new RegExp(a + '\\s*[（(]|[（(][^）)]{0,20}' + a).test(text)) continue;
     const sn = sentences.find(x => x.includes(a)) || a;
     add(sn.length <= 60 ? sn : a, {cat:'TERMINOLOGY_LANGUAGE', sub:'abbreviation_unexplained', sev:'low', act:'clarify', why:`英文縮寫「${a}」第一次出現沒有中文說明，一般讀者可能看不懂。`});
   }
@@ -7023,9 +7065,9 @@ function ruleReview(text, docType){
   const plain = text.replace(/\s/g, '');
   if(isCard && plain.length > 320) add(paras[0].slice(0, 40), {cat:'STRUCTURE_QA_LOGIC', sub:'card_text_too_long', sev:'low', act:'rewrite', why:`圖卡全文約 ${plain.length} 字，超過一張圖卡適合的長度（約 300 字內），建議精簡。`});
   if(!isCard && paras.length >= 4){
-    const tail = paras.slice(-2).join('');
+    const body = paras.filter(p => !/^\d{1,3}$/.test(p)); const tail = body.slice(-5).join('');
     if(!/建議|記得|可以|請|試著|不妨|開始|諮詢|就醫|檢查|篩檢|行動|一起|從今天/.test(tail))
-      add(paras[paras.length - 1].slice(0, 40), {cat:'STRUCTURE_QA_LOGIC', sub:'missing_call_to_action', sev:'low', act:'add_context', why:'文章結尾沒有給讀者具體可做的行動建議，讀完不知道下一步。'});
+      add(body[body.length - 1].slice(0, 40), {cat:'STRUCTURE_QA_LOGIC', sub:'missing_call_to_action', sev:'low', act:'add_context', why:'文章結尾沒有給讀者具體可做的行動建議，讀完不知道下一步。'});
   }
 
   const rank = {high:0, medium:1, low:2};
