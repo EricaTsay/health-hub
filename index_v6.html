@@ -931,6 +931,7 @@ body{background:var(--bg);display:block;height:auto;min-height:100vh;overflow:au
 .action-btn.primary{background:var(--brand-grad)}
 .action-btn.secondary:hover{border-color:var(--green)}
 .empty-hint{padding:2rem 0}
+.cat-scope{display:grid;gap:2px;margin:-2px 0 8px 10px;font-size:11.5px;line-height:1.5;color:var(--text3,#7a8580)}
 .oos-card{border:1px solid var(--amber);background:var(--amber-bg);border-radius:12px;padding:18px 20px;margin:8px 0;color:var(--text,#1f2d27);font-size:14px;line-height:1.7}
 .oos-card .oos-title{font-weight:700;color:var(--amber-dark);font-size:15px;display:flex;align-items:center;gap:6px;margin-bottom:6px}
 .oos-card p{margin:0 0 10px}.oos-card .oos-sub{font-size:13px;color:var(--text2,#4a5a52);margin-bottom:8px}
@@ -1820,7 +1821,7 @@ body{background:var(--bg);display:block;height:auto;min-height:100vh;overflow:au
                     <i class="ti ti-paperclip"></i>附加檔案（圖片／PDF／Word）
                     <input type="file" id="review-file" accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple hidden onchange="addReviewFiles(this.files); this.value='';">
                   </label>
-                  <span class="attach-hint">圖卡、商品DM 可上傳完稿圖片；文章、新聞稿可上傳 PDF。單檔上限 15MB。任何文字、PDF、Word 都會先做基本檢查；圖片需檔名對應示範圖卡，或待 AI 初審串接後支援。</span>
+                  <span class="attach-hint">圖卡、商品DM 可上傳完稿圖片；文章、新聞稿可上傳 PDF。單檔上限 15MB。圖片會先做文字辨識；文字、PDF、Word、圖片都會依九大審閱模組做基本檢查。</span>
                   <div id="review-file-list" class="attach-list"></div>
                 </div>
                 <button class="primary" onclick="runReview()" style="margin-bottom:1.25rem"><i class="ti ti-shield-check"></i>執行 AI 預審</button>
@@ -6837,46 +6838,123 @@ async function docxToText(base64){
   return ((await lib.extractRawText({arrayBuffer: buf.buffer})).value || '').trim();
 }
 
-/* ── 基本檢查（規則比對，非 AI）：任何文字都能跑；示範主題對不到時使用。
-   之後接上 AI 後端時，這層可保留當第一道初篩（AI 串接仍走 runReview 的 ai() 路徑，未更動）。 ── */
+/* ── 基本檢查（規則比對，非 AI）：依九大審閱模組逐項比對字面線索。
+   任何文字都能跑；示範內容對不到時使用。接上 AI 後，「需 AI 判斷」的部分由 AI 補上，AI 串接路徑（ai()）不受影響。
+   用語清單集中在 REVIEW_LEXICON，之後增刪只改這裡。 ── */
+const REVIEW_LEXICON = {
+  // 6 用詞與術語：首次出現需要白話說明的醫學術語（後面 15 字內沒有括號或「也就是／即」就提醒）
+  jargon: ['糖化血色素','HbA1c','eGFR','腎絲球過濾率','骨質密度T值','T值','LDL','HDL','三酸甘油酯','收縮壓','舒張壓','BMI','心房顫動','動脈粥狀硬化',
+           '胰島素阻抗','幽門螺旋桿菌','偽陽性','偽陰性','敏感度','特異度','相對風險','勝算比','盛行率','發生率','標準化死亡率','預後','緩解','轉移','原位癌','分期','切片','標靶藥物','免疫療法'],
+  // 9 品牌語調：網路用語與內部用語
+  slang: ['超扯','很瞎','傻眼','暴風','狂推','必看','神器','懶人包','快筆記','99%的人都不知道','醫生不說','不藏私','嚇壞','驚呆','秒懂'],
+  internal: ['保戶關懷','業務員','招攬','增員','業績','KPI','保單轉換','加保','保額不足'],
+};
 const REVIEW_RULES = [
-  {re:/保證|百分之百|100%有效|絕對(?:有效|安全|不會)|根治|治癒|永不復發|完全(?:預防|治好|杜絕)|徹底(?:消除|治好)/, cat:'MEDICAL_INTERPRETATION', sub:'absolute_claim', sev:'high', act:'soften',
-   why:'用語過於絕對（保證、根治、治癒等），健康與醫療效果因人而異，可能超出可支持範圍，也可能涉及醫療廣告相關規範。'},
-  {re:/最有效|最好的|最佳|第一名|唯一(?:的)?(?:方法|選擇|解方)|首選/, cat:'RISK_COMMUNICATION_SCOPE', sub:'superlative_claim', sev:'medium', act:'soften',
-   why:'最高級或排他用語（最有效、唯一、首選）需要明確依據，否則容易誤導讀者。'},
-  {re:/(?:吃|喝|服用|補充)[^。！？\n]{0,10}(?:就能|就可以|即可|馬上)(?:預防|治療|降低|改善|消除|逆轉)/, cat:'MEDICAL_INTERPRETATION', sub:'food_efficacy_claim', sev:'medium', act:'soften',
+  // 4 醫療詮釋
+  {cat:'MEDICAL_INTERPRETATION', sub:'absolute_claim', sev:'high', act:'soften',
+   re:/保證|百分之百|100%有效|絕對(?:有效|安全|不會)|根治|治癒|永不復發|完全(?:預防|治好|杜絕)|徹底(?:消除|治好)/,
+   why:'用語過於絕對（保證、根治、治癒等），健康與醫療效果因人而異，可能超出可支持範圍，也可能涉及醫療廣告規範。'},
+  {cat:'MEDICAL_INTERPRETATION', sub:'food_efficacy_claim', sev:'medium', act:'soften',
+   re:/(?:吃|喝|服用|補充)[^。！？\n]{0,10}(?:就能|就可以|即可|馬上)(?:預防|治療|降低|改善|消除|逆轉)/,
    why:'把單一食物或補充品與預防、治療效果直接連結，可能構成療效宣稱。'},
-  {re:/自行(?:停藥|減藥|加藥|調整藥量)|不(?:用|必|需)(?:看醫生|就醫|吃藥)|(?:取代|代替)(?:藥物|治療|就醫)/, cat:'RISK_COMMUNICATION_SCOPE', sub:'unsafe_medical_advice', sev:'high', act:'rewrite',
+  {cat:'MEDICAL_INTERPRETATION', sub:'causal_overstatement', sev:'medium', act:'soften',
+   re:/(?:就會|一定會|必定|註定)(?:得|罹患|致癌|中風|失智|死)|(?:導致|造成)[^。！？\n]{0,6}(?:癌症|失智|中風)的(?:元凶|主因)/,
+   why:'因果關係說得太滿；多數健康風險是「增加機率」而不是「一定會」。'},
+  // 5 風險溝通與適用範圍
+  {cat:'RISK_COMMUNICATION_SCOPE', sub:'superlative_claim', sev:'medium', act:'soften',
+   re:/最有效|最好的|最佳|第一名|唯一(?:的)?(?:方法|選擇|解方)|首選/,
+   why:'最高級或排他用語（最有效、唯一、首選）需要明確依據，否則容易誤導讀者。'},
+  {cat:'RISK_COMMUNICATION_SCOPE', sub:'unsafe_medical_advice', sev:'high', act:'rewrite',
+   re:/自行(?:停藥|減藥|加藥|調整藥量)|不(?:用|必|需)(?:看醫生|就醫|吃藥)|(?:取代|代替)(?:藥物|治療|就醫)/,
    why:'可能讓讀者自行改變治療或延誤就醫，建議改為「請與醫師討論」。'},
-  {re:/致命|猝死|會死|可怕|恐怖|嚇人|毀了|後果不堪設想/, cat:'BRAND_TONE_CONSISTENCY', sub:'fear_based_tone', sev:'medium', act:'soften',
+  {cat:'RISK_COMMUNICATION_SCOPE', sub:'one_size_fits_all', sev:'low', act:'clarify',
+   re:/所有人都(?:應該|要|必須)|每個人都(?:應該|要|必須)|人人都(?:要|該)|任何人都(?:適合|可以)/,
+   why:'建議一體適用；孕婦、慢性病人、長者等族群可能不適用，建議補充適用對象或「請先諮詢醫師」。'},
+  // 9 品牌語調
+  {cat:'BRAND_TONE_CONSISTENCY', sub:'fear_based_tone', sev:'medium', act:'soften',
+   re:/致命|猝死|會死|可怕|恐怖|嚇人|毀了|後果不堪設想/,
    why:'恐嚇式用語不符合「專業、溫暖、值得信賴」的品牌語調，也可能不當引發焦慮。'},
-  {re:/立即投保|趕快(?:買|投保)|快來投保|保費最(?:低|便宜)|理賠最快|保證理賠|不買(?:會)?後悔|限時(?:優惠|搶購)/, cat:'BRAND_TONE_CONSISTENCY', sub:'insurance_solicitation', sev:'high', act:'remove',
+  {cat:'BRAND_TONE_CONSISTENCY', sub:'insurance_solicitation', sev:'high', act:'remove',
+   re:/立即投保|趕快(?:買|投保)|快來投保|保費最(?:低|便宜)|理賠最快|保證理賠|不買(?:會)?後悔|限時(?:優惠|搶購)/,
    why:'衛教內容出現保險招攬或比較性用語，需經法遵確認，一般衛教文章不宜放入。'},
+  {cat:'BRAND_TONE_CONSISTENCY', sub:'excessive_exclamation', sev:'low', act:'soften',
+   re:/[!！]{2,}|[?？][!！]|[!！][?？]/,
+   why:'連續驚嘆號或問驚號語氣浮誇，與品牌的專業語調不一致。'},
+  {cat:'BRAND_TONE_CONSISTENCY', sub:'internet_slang', sev:'low', act:'rewrite',
+   re:new RegExp(REVIEW_LEXICON.slang.join('|')),
+   why:'網路用語或標題黨用語，與品牌的專業、值得信賴語調不一致。'},
+  {cat:'BRAND_TONE_CONSISTENCY', sub:'internal_label_in_public_copy', sev:'low', act:'rewrite',
+   re:new RegExp(REVIEW_LEXICON.internal.join('|')),
+   why:'出現公司內部經營用語，一般民眾閱讀的衛教內容不宜使用。'},
+  // 3 來源與證據
+  {cat:'SOURCE_EVIDENCE', sub:'vague_attribution', sev:'medium', act:'confirm',
+   re:/(?:研究|調查|統計|專家|醫師|醫生|學者|國外)(?:顯示|指出|表示|發現|證實)/,
+   test:sn => !/(?:\d{2,4}\s*年|署|部|大學|醫院|學會|期刊|WHO|世界衛生組織|國健|疾管|衛福)/.test(sn),
+   why:'只寫「研究顯示」「專家表示」，沒有說明是哪個研究、哪個單位或年份，讀者無法查證。', extra:{verification_needed:'yes', verification_target:'這個說法的研究或發言出處（單位、年份）。'}},
+  // 2 資料時效
+  {cat:'CURRENCY_TIMELINESS', sub:'relative_time_without_year', sev:'low', act:'clarify',
+   re:/今年|去年|前年|近日|日前|最近(?:一項|的)?研究|最新(?:研究|統計|數據)/,
+   test:sn => !/(?:19|20)\d{2}|\d{2,3}\s*年/.test(sn),
+   why:'「今年、最新研究」這類相對時間沒寫年份，日後重複使用時讀者無法判斷資料新舊。', extra:{time_sensitive:'yes'}},
 ];
 const _SRC_HINT = /資料來源|來源[:：]|根據|依據|指出|調查|研究|統計|報告|年報|署|部|WHO|世界衛生組織|期刊|學會/;
+
+/* 九大模組各自「規則能查什麼／需要 AI 判斷什麼」，結果頁的九類總覽會顯示 */
+const RULE_SCOPE = {
+  DATA_FACTUAL_ACCURACY:   {rule:'比例沒寫年份或對象、百分比超過 100%', ai:'數字本身是否正確'},
+  CURRENCY_TIMELINESS:     {rule:'5 年以上的舊資料、沒寫年份的「今年／最新研究」', ai:'是否已有新版資料'},
+  SOURCE_EVIDENCE:         {rule:'數字沒附來源、「研究顯示」沒寫出處、圖卡沒有資料來源', ai:'來源是否支持這個說法'},
+  MEDICAL_INTERPRETATION:  {rule:'保證／根治、食物療效、因果說太滿', ai:'醫學上是否正確'},
+  RISK_COMMUNICATION_SCOPE:{rule:'最有效／唯一、自行停藥、一體適用', ai:'對特定族群是否不適用'},
+  TERMINOLOGY_LANGUAGE:    {rule:'英文縮寫與醫學術語沒有白話說明', ai:'一般錯字與用詞'},
+  CONTEXT_CONSISTENCY:     {rule:'標題提到的主題內文沒出現', ai:'圖文是否相符、受眾是否一致'},
+  STRUCTURE_QA_LOGIC:      {rule:'文章沒有結尾行動建議、段落過長、圖卡字數過多', ai:'段落順序是否合理'},
+  BRAND_TONE_CONSISTENCY:  {rule:'恐嚇語氣、保險招攬、連續驚嘆號、網路用語、內部用語', ai:'整體語氣是否得體'},
+};
+
 function ruleReview(text, docType){
   const findings = [], seen = new Set();
   const paras = text.split(/\n+/).map(x => x.trim()).filter(Boolean);
   const pidOf = t => { const i = paras.findIndex(p => p.includes(t)); return 'P' + (i + 1 || 1); };
   const cut = sn => sn.length <= 60 ? sn : sn.slice(0, 60);
   const add = (flag, r, extra) => {
-    flag = flag.trim(); if(!flag || seen.has(flag) || findings.length >= 15) return; seen.add(flag);
+    flag = (flag || '').trim(); const key = r.sub + '|' + flag;
+    if(!flag || seen.has(key) || findings.length >= 20) return; seen.add(key);
     findings.push(Object.assign({passage_id:pidOf(flag), flagged_text:flag, issue_category:r.cat, issue_subcategory:r.sub,
       issue_explanation:r.why, severity:r.sev, verification_needed:'no', verification_target:null, time_sensitive:'no', recommended_action:r.act,
-      uncertainty_note:'規則比對結果，未判斷上下文；請人工確認是否確實有問題。', suggested_revision:null}, extra||{}));
+      uncertainty_note:'規則比對結果，未判斷上下文；請人工確認是否確實有問題。', suggested_revision:null}, r.extra||{}, extra||{}));
   };
-  // 以句子為單位標示，人工比較好判斷
   const sentences = text.split(/(?<=[。！？!?；;\n])/).map(x => x.trim()).filter(Boolean);
-  REVIEW_RULES.forEach(r => sentences.forEach(sn => { const m = sn.match(r.re); if(m) add(sn.length <= 60 ? sn : m[0], r); }));
-  // 數字沒附來源：句子有百分比／倍數／人數，同句與前後句都沒有來源線索
+  const isCard = docType === '健康圖卡' || docType === '商品DM';
+
+  // 2–5、9：句子層級的用語規則
+  REVIEW_RULES.forEach(r => sentences.forEach(sn => { const m = sn.match(r.re); if(m && (!r.test || r.test(sn))) add(sn.length <= 60 ? sn : m[0], r); }));
+  // 連續驚嘆號會被斷句切開，改以整行比對
+  const exR = REVIEW_RULES.find(r => r.sub === 'excessive_exclamation');
+  paras.forEach(p => { if(exR.re.test(p)){ const sn = sentences.find(x => p.includes(x) && /[!！?？]$/.test(x)) || p; add(cut(sn), exR); } });
+
+  // 1 數據正確性：百分比超過 100%；比例沒寫年份或對象
+  sentences.forEach(sn => {
+    for(const m of sn.matchAll(/(\d+(?:\.\d+)?)\s*(?:%|％)/g)) if(+m[1] > 100 && !/成長|增加|上升|提高|倍/.test(sn))
+      add(cut(sn), {cat:'DATA_FACTUAL_ACCURACY', sub:'percentage_over_100', sev:'medium', act:'confirm', why:'百分比超過 100%，請確認數字或描述方式（例如是否為成長率）。'}, {verification_needed:'yes', verification_target:'此百分比的正確數值與計算基準。'});
+    if(/近?\s*[一二三四五六七八九\d]\s*成|\d+(?:\.\d+)?\s*(?:%|％)|每\s*\d+\s*人(?:就有|中有)/.test(sn)
+       && !/(?:19|20)\d{2}|\d{2,3}\s*年/.test(sn) && !/\d+\s*歲|成年人|成人|長者|兒童|孕婦|男性|女性|國人|民眾|患者|病人|族群|學童|青少年/.test(sn))
+      add(cut(sn), {cat:'DATA_FACTUAL_ACCURACY', sub:'proportion_needs_period_context', sev:'low', act:'clarify', why:'比例沒有說明統計年份與對象，讀者無法判斷適用範圍。'}, {verification_needed:'yes', verification_target:'此比例的統計年份與對象（年齡、族群）。'});
+  });
+
+  // 3 來源與證據：數字沒附來源（同句與前後句都沒有來源線索）
   sentences.forEach((sn, i) => {
     if(!/\d+(?:\.\d+)?\s*(?:%|％|倍|萬人|人次|分之)/.test(sn)) return;
-    const ctx = [sentences[i-1]||'', sn, sentences[i+1]||''].join('');
-    if(_SRC_HINT.test(ctx)) return;
-    add(cut(sn), {cat:'SOURCE_EVIDENCE', sub:'statistic_without_source', sev:'medium', act:'confirm',
-      why:'這句有統計數字，但前後沒有看到出處與年份，讀者與審閱者無法查證。'}, {verification_needed:'yes', verification_target:'此數字的官方出處、發布單位與統計年份。'});
+    if(_SRC_HINT.test([sentences[i-1]||'', sn, sentences[i+1]||''].join(''))) return;
+    add(cut(sn), {cat:'SOURCE_EVIDENCE', sub:'statistic_without_source', sev:'medium', act:'confirm', why:'這句有統計數字，但前後沒有看到出處與年份，讀者與審閱者無法查證。'}, {verification_needed:'yes', verification_target:'此數字的官方出處、發布單位與統計年份。'});
   });
-  // 資料年份可能過舊（距今 5 年以上）
+  // 3 來源與證據：圖卡／DM 有數字但整份沒有「資料來源」
+  if(isCard && /\d/.test(text) && !/資料來源|來源[:：]|出處/.test(text)){
+    const first = sentences.find(sn => /\d/.test(sn));
+    if(first) add(cut(first), {cat:'SOURCE_EVIDENCE', sub:'card_source_missing', sev:'medium', act:'add_context', why:'圖卡或 DM 有數據，但整份沒有看到「資料來源」標示，發布前需補上出處與年份。'});
+  }
+
+  // 2 資料時效：引用 5 年以上的資料
   const nowY = new Date().getFullYear();
   sentences.forEach(sn => {
     const ys = [];
@@ -6885,24 +6963,70 @@ function ruleReview(text, docType){
     if(ys.length && Math.max(...ys) <= nowY - 5) add(cut(sn), {cat:'CURRENCY_TIMELINESS', sub:'possibly_outdated_year', sev:'low', act:'update',
       why:'引用的資料年份距今 5 年以上，建議確認是否有較新一期的官方資料。'}, {verification_needed:'yes', time_sensitive:'yes', verification_target:'同一指標最新一期的官方數據與年份。'});
   });
-  // 英文縮寫第一次出現沒有中文說明（最多提 3 個）
-  const abbr = new Set(), okAbbr = /^(?:AI|PDF|APP|QR|DNA|OK|COVID|WHO)$/;
-  for(const m of text.matchAll(/(?<![A-Za-z])[A-Z]{2,6}(?![A-Za-z])/g)){
-    const a = m[0]; if(abbr.has(a) || okAbbr.test(a) || abbr.size >= 3) continue; abbr.add(a);
-    if(/[（(]/.test(text.slice(Math.max(0, m.index - 8), m.index + a.length + 12))) continue;
+
+  // 6 用詞與術語：英文縮寫、醫學術語第一次出現沒有說明（各最多提 3 個）
+  const explained = (idx, len) => /[（(]|也就是|即為|是指|指的是/.test(text.slice(Math.max(0, idx - 8), idx + len + 15));
+  const abbr = new Set(), okAbbr = /^(?:AI|PDF|APP|QR|DNA|OK|COVID|WHO|CT|MRI|X)$/;
+  for(const m of text.matchAll(/(?<![A-Za-z])[A-Z][A-Za-z0-9]{1,5}(?![A-Za-z])/g)){
+    const a = m[0]; if(!/[A-Z].*[A-Z]|^[A-Z]{2,}/.test(a) || abbr.has(a) || okAbbr.test(a) || abbr.size >= 3) continue; abbr.add(a);
+    if(explained(m.index, a.length)) continue;
     const sn = sentences.find(x => x.includes(a)) || a;
-    add(sn.length <= 60 ? sn : a, {cat:'TERMINOLOGY_LANGUAGE', sub:'abbreviation_unexplained', sev:'low', act:'clarify',
-      why:`英文縮寫「${a}」第一次出現沒有中文說明，一般讀者可能看不懂。`});
+    add(sn.length <= 60 ? sn : a, {cat:'TERMINOLOGY_LANGUAGE', sub:'abbreviation_unexplained', sev:'low', act:'clarify', why:`英文縮寫「${a}」第一次出現沒有中文說明，一般讀者可能看不懂。`});
   }
+  let jn = 0;
+  REVIEW_LEXICON.jargon.forEach(w => {
+    if(jn >= 3 || abbr.has(w)) return; const i = text.indexOf(w); if(i < 0 || explained(i, w.length)) return; jn++;
+    const sn = sentences.find(x => x.includes(w)) || w;
+    add(sn.length <= 60 ? sn : w, {cat:'TERMINOLOGY_LANGUAGE', sub:'jargon_unexplained', sev:'low', act:'clarify', why:`醫學術語「${w}」沒有白話說明，一般讀者可能不懂意思。`});
+  });
+
+  // 7 脈絡一致性：第一行當標題，標題的主題詞在內文沒出現
+  if(paras.length >= 3 && paras[0].length <= 40){
+    const body = paras.slice(1).join('');
+    const words = (paras[0].match(/[一-鿿]{2,}/g) || []).flatMap(w => w.length > 4 ? [w.slice(0, 2), w.slice(-2)] : [w]);
+    const miss = words.filter(w => w.length >= 2 && !body.includes(w) && !/如何|什麼|怎麼|一次|為何|知道|注意|健康|重要/.test(w));
+    if(words.length && miss.length === words.length) add(paras[0], {cat:'CONTEXT_CONSISTENCY', sub:'title_body_mismatch', sev:'low', act:'clarify', why:'標題提到的主題詞在內文沒有出現，標題與內容可能對不上。'});
+  }
+
+  // 8 結構與問答邏輯：段落過長、圖卡字數過多、文章沒有結尾行動建議
+  const longP = paras.find(p => p.length > 250);
+  if(longP) add(longP.slice(0, 40), {cat:'STRUCTURE_QA_LOGIC', sub:'paragraph_too_long', sev:'low', act:'rewrite', why:`這一段約 ${longP.length} 字，手機閱讀負擔大，建議拆成 2–3 段或改用條列。`});
+  const plain = text.replace(/\s/g, '');
+  if(isCard && plain.length > 320) add(paras[0].slice(0, 40), {cat:'STRUCTURE_QA_LOGIC', sub:'card_text_too_long', sev:'low', act:'rewrite', why:`圖卡全文約 ${plain.length} 字，超過一張圖卡適合的長度（約 300 字內），建議精簡。`});
+  if(!isCard && paras.length >= 4){
+    const tail = paras.slice(-2).join('');
+    if(!/建議|記得|可以|請|試著|不妨|開始|諮詢|就醫|檢查|篩檢|行動|一起|從今天/.test(tail))
+      add(paras[paras.length - 1].slice(0, 40), {cat:'STRUCTURE_QA_LOGIC', sub:'missing_call_to_action', sev:'low', act:'add_context', why:'文章結尾沒有給讀者具體可做的行動建議，讀完不知道下一步。'});
+  }
+
   const rank = {high:0, medium:1, low:2};
   findings.sort((a,b) => rank[a.severity] - rank[b.severity]).forEach((f,i) => f.finding_id = 'F'+(i+1));
   return {
     content_type: docType,
+    review_mode: 'rules',
     overall_status: findings.length ? 'needs_human_review' : 'no_actionable_issue_found',
-    summary: findings.length ? `基本檢查找到 ${findings.length} 個用語或標示上值得確認的地方；這是規則比對，不判斷醫學內容是否正確。` : '基本檢查沒有找到常見的用語或標示問題；這是規則比對，不代表內容已確認正確。',
+    summary: findings.length ? `九大模組基本檢查找到 ${findings.length} 個值得確認的地方；這是規則比對，不判斷醫學內容是否正確。` : '九大模組基本檢查沒有找到常見問題；這是規則比對，不代表內容已確認正確。',
     findings,
-    limitations: '基本檢查只比對常見的法遵用語、來源標示、資料年份與英文縮寫，不理解上下文，也不判斷醫學內容是否正確。完整初審需接上 AI 預審。'
+    limitations: '基本檢查依九大模組比對字面線索，不理解上下文，也不判斷醫學內容是否正確；各模組「需 AI 判斷」的部分，待接上 AI 初審後補上。'
   };
+}
+
+/* 圖片文字辨識（OCR）：tesseract.js，繁中＋英文；第一次使用會下載辨識資料 */
+let _ocrLoading = null;
+function loadTesseract(){
+  if(window.Tesseract) return Promise.resolve(window.Tesseract);
+  return _ocrLoading = _ocrLoading || new Promise((res, rej) => {
+    const el = document.createElement('script');
+    el.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+    el.onload = () => res(window.Tesseract); el.onerror = () => rej(new Error('文字辨識元件載入失敗'));
+    document.head.appendChild(el);
+  });
+}
+async function ocrImage(dataUrl, onProgress){
+  const T = await loadTesseract();
+  const r = await T.recognize(dataUrl, 'chi_tra+eng', {logger: m => { if(onProgress && m.status) onProgress(m.status, m.progress || 0); }});
+  // 中文字之間的辨識空白去掉，保留換行
+  return (r.data.text || '').replace(/([一-鿿，。、！？：；（）「」])[ \t]+(?=[一-鿿，。、！？：；（）「」])/g, '$1').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 async function demoAttachmentText(atts){
@@ -6957,12 +7081,31 @@ async function runReview(){
     await demoDelay();
     let reviewText = content, attNote = '', attTopic = null;
     if(atts.length && !content){
-      const r = await demoAttachmentText(atts);
+      let r = await demoAttachmentText(atts);
+      const imgs = atts.filter(a => a.kind === 'image');
+      if(!r.text && imgs.length){
+        const setP = (msg) => { result.innerHTML = `<div class="detail-card"><div class="dc-body loading"><span class="spinner-sm"></span>${msg}</div></div>`; };
+        setP('圖片文字辨識中…（第一次使用需下載辨識資料，約 10–30 秒）');
+        try{
+          let all = '';
+          for(const [i, a] of imgs.entries()){
+            const t = await ocrImage(a.dataUrl, (st, p) => { if(st === 'recognizing text') setP(`辨識「${esc(a.name)}」中… ${Math.round(p*100)}%${imgs.length > 1 ? `（${i+1}／${imgs.length}）` : ''}`); });
+            if(t) all += (all ? '\n\n' : '') + t;
+          }
+          if(all.replace(/\s/g,'').length >= 6){
+            const box = document.getElementById('review-input'); box.value = all; box.focus();
+            result.innerHTML = demoGuideCard('已辨識出圖片文字，請確認後再審閱',
+              `辨識結果已放進上方輸入框。中文辨識偶爾會認錯字，請先修正明顯的錯字，再按「執行 AI 預審」，平台會依九大審閱模組逐項檢查。<br/><br/>
+               圖片的版面、字級、圖文是否相符，需待 AI 初審串接後才能判斷。`);
+            return;
+          }
+        }catch(e){ console.warn(e); }
+      }
       if(!r.text){
         result.innerHTML = demoGuideCard('示範模式讀不到這個附件的內容',
           `示範模式不做影像辨識，附件是用以下方式對應示範內容：<br/><br/>
            ・<b>PDF／Word</b>：讀出文字後做基本檢查（掃描成圖片的 PDF 讀不到文字）<br/>
-           ・<b>圖片</b>：依<b>檔名</b>對應示範主題的圖卡，例如本平台匯出的圖卡 PNG，或檔名含主題名稱（如「乳癌.png」）<br/><br/>
+           ・<b>圖片</b>：先以文字辨識讀出圖上的文字；字太小、藝術字或背景太雜時可能讀不到，可改為直接貼上文字<br/><br/>
            也可以直接把文字貼到上方輸入框。要逐字分析圖片或任意 PDF，請於右上角輸入 Anthropic API Key 後再執行。`);
         return;
       }
@@ -7233,14 +7376,15 @@ let catOverviewOpen = false;
 function toggleCatOverview(){ catOverviewOpen = !catOverviewOpen; renderAside('review'); }
 function categoryOverviewHTML(fs){
   const all = REVIEW_BUCKETS.flatMap(b=>b.cats);
+  const rules = !!(lastReviewData && lastReviewData.review_mode === 'rules' && fs === lastReviewData.findings);
   const hit = all.filter(c=>fs.some(f=>f.issue_category===c)).length;
   const detail = `<div class="cat-list" style="margin-top:10px">${REVIEW_BUCKETS.map(b=>`
     <div class="cat-group">${b.label}</div>
     ${b.cats.map(c=>{ const n = fs.filter(f=>f.issue_category===c).length;
-      return `<div class="cat-row ${n?'has':'none'}"><span class="cn">${CAT_LABEL[c]}</span><span class="cs">${n ? n+' 則意見' : '未發現待確認項目'}</span></div>`; }).join('')}`).join('')}</div>`;
+      return `<div class="cat-row ${n?'has':'none'}"><span class="cn">${CAT_LABEL[c]}</span><span class="cs">${n ? n+' 則意見' : (rules ? '規則未發現' : '未發現待確認項目')}</span></div>${rules && RULE_SCOPE[c] ? `<div class="cat-scope"><span>規則已查：${esc(RULE_SCOPE[c].rule)}</span><span>需 AI 判斷：${esc(RULE_SCOPE[c].ai)}</span></div>` : ''}`; }).join('')}`).join('')}</div>`;
   return `<div class="cat-sum"><b>${hit}</b> 類有意見<span>・${all.length-hit} 類未發現待確認項目</span></div>
     <div class="cat-bar">${all.map(c=>`<i class="${fs.some(f=>f.issue_category===c)?'on':''}" title="${CAT_LABEL[c]}"></i>`).join('')}</div>
-    <button class="rd-link" onclick="toggleCatOverview()">${catOverviewOpen?'收合':'展開 9 類'}<i class="ti ti-chevron-${catOverviewOpen?'up':'down'}"></i></button>
+    <button class="rd-link" onclick="toggleCatOverview()">${catOverviewOpen?'收合':(rules?'展開 9 類（含規則範圍）':'展開 9 類')}<i class="ti ti-chevron-${catOverviewOpen?'up':'down'}"></i></button>
     ${catOverviewOpen ? detail : ''}`;
 }
 function decisionCounts(fs){
@@ -7291,7 +7435,7 @@ function renderReviewResult(data, isDemo){
   const linkedLine = reviewLinked && currentWork
     ? `<div class="compliance-note" style="margin:14px 0 12px"><i class="ti ti-file-pencil" style="font-size:14px;margin-top:1px"></i><span>預審對象：作品「${esc(currentWork.topic)}」${esc(currentWork.draft.type)} v${currentWork.version}・第 ${round} 輪預審。<a href="#" onclick="unlinkReview();return false;">改為手動貼上其他內容</a></span></div>` : '';
   const demoLine = isDemo === 'rules'
-    ? `<div class="compliance-note" style="margin:0 0 12px"><i class="ti ti-list-check" style="font-size:14px;margin-top:1px"></i><span>基本檢查結果：用規則比對常見的法遵用語、來源標示、資料年份與縮寫，不是 AI 審閱，也不判斷醫學內容是否正確。完整 AI 初審將於串接後啟用。</span></div>`
+    ? `<div class="compliance-note" style="margin:0 0 12px"><i class="ti ti-list-check" style="font-size:14px;margin-top:1px"></i><span>基本檢查結果：依九大審閱模組做規則比對，不是 AI 審閱，也不判斷醫學內容是否正確；右側「9 類檢核總覽」可展開看各模組的規則範圍與需 AI 判斷的部分。</span></div>`
     : isDemo
     ? `<div class="compliance-note" style="margin:0 0 12px"><i class="ti ti-flask" style="font-size:14px;margin-top:1px"></i><span>示範結果：依內建範例逐字比對送審內容產生；輸入 API Key 即為真實 AI 預審。</span></div>` : '';
 

@@ -7,7 +7,7 @@
 專案是單檔 `index.html`（收集／轉譯／審閱三大功能，無建置流程）。
 App 介面的變數在 `index.html` 的 `:root`；**健康圖卡**是獨立的子系統，變數 scope 在 `.infocard-canvas`。
 
-參考稿：`claude design/健康圖文樣式.dc.html`（本設計系統圖卡部分的視覺依據）。
+參考稿：`設計參考/claude design/健康圖文樣式.dc.html`（本設計系統圖卡部分的視覺依據）。
 
 ---
 
