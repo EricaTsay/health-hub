@@ -7486,7 +7486,7 @@ function categoryOverviewHTML(fs){
   const detail = `<div class="cat-list" style="margin-top:10px">${REVIEW_BUCKETS.map(b=>`
     <div class="cat-group">${b.label}</div>
     ${b.cats.map(c=>{ const n = fs.filter(f=>f.issue_category===c).length;
-      return `<div class="cat-row ${n?'has':'none'}"><span class="cn">${CAT_LABEL[c]}</span><span class="cs">${n ? n+' 則意見' : (rules ? '規則未發現' : '未發現待確認項目')}</span></div>${rules && RULE_SCOPE[c] ? `<div class="cat-scope"><span>規則已查：${esc(RULE_SCOPE[c].rule)}</span><span>需 AI 判斷：${esc(RULE_SCOPE[c].ai)}</span></div>` : ''}`; }).join('')}`).join('')}</div>`;
+      return `<div class="cat-row ${n?'has':'none'}"><span class="cn">${CAT_LABEL[c]}</span><span class="cs">${n ? n+' 則意見' : (rules ? '規則未發現' : '未發現待確認項目')}</span></div>${rules && RULE_SCOPE[c] ? `<div class="cat-scope"><span>規則已查：${esc((lastReviewData.checklog && lastReviewData.checklog[c]) || RULE_SCOPE[c].rule)}</span><span>需 AI 判斷：${esc(RULE_SCOPE[c].ai)}</span></div>` : ''}`; }).join('')}`).join('')}</div>`;
   return `<div class="cat-sum"><b>${hit}</b> 類有意見<span>・${all.length-hit} 類未發現待確認項目</span></div>
     <div class="cat-bar">${all.map(c=>`<i class="${fs.some(f=>f.issue_category===c)?'on':''}" title="${CAT_LABEL[c]}"></i>`).join('')}</div>
     <button class="rd-link" onclick="toggleCatOverview()">${catOverviewOpen?'收合':(rules?'展開 9 類（含規則範圍）':'展開 9 類')}<i class="ti ti-chevron-${catOverviewOpen?'up':'down'}"></i></button>
@@ -7560,7 +7560,7 @@ function renderReviewResult(data, isDemo){
     ${none && data.review_mode !== 'rules' ? `<div class="rv-card"><div class="review-empty-ok">${esc(data.limitations || REVIEW_LIMITATION)}</div></div>` : `
     <div class="review-cols">
       <div class="rv-card">
-        <div class="rv-card-h"><i class="ti ti-file-text"></i>${data.review_mode === 'rules' ? '讀取到的原文（點標示跳到意見）' : '送審原文（點標示跳到意見）'}</div>
+        <div class="rv-card-h"><i class="ti ti-file-text"></i>送審原文（點標示跳到意見）</div>
         <div class="rv-src">${srcHTML}</div>
         <div class="rv-legend">
           <span><i class="sw" style="background:#FED7D7"></i>紅＝高</span>
@@ -7571,8 +7571,7 @@ function renderReviewResult(data, isDemo){
       </div>
       <div class="rv-card">
         <div class="rv-card-h"><i class="ti ti-list-check"></i>預審意見與你的決定</div>
-        ${buckets || '<div class="subtle" style="padding:6px 2px 10px">規則比對沒有找到待確認項目。下方是九大模組實際檢查的範圍，請搭配人工判讀。</div>'}
-        ${data.checklog ? checklogHTML(data) : ''}
+        ${buckets || '<div class="subtle" style="padding:6px 2px 10px">規則比對沒有找到待確認項目。右側「9 類檢核總覽」可展開看各模組實際檢查的範圍，請搭配人工判讀。</div>'}
       </div>
     </div>`}
     ${reviewLinked ? '' : `<div class="detail-actions" style="margin-top:14px">
