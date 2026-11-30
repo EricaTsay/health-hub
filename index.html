@@ -931,6 +931,11 @@ body{background:var(--bg);display:block;height:auto;min-height:100vh;overflow:au
 .action-btn.primary{background:var(--brand-grad)}
 .action-btn.secondary:hover{border-color:var(--green)}
 .empty-hint{padding:2rem 0}
+.checklog{margin-top:12px;border-top:1px solid var(--border,#e3e7e4);padding-top:10px;display:grid;gap:8px}
+.checklog-h{font-weight:700;font-size:13px}
+.cl-row{display:grid;gap:2px;font-size:12.5px;line-height:1.55}
+.cl-row b{font-size:12.5px}
+.cl-row .cl-ai{color:var(--text3,#7a8580);font-size:11.5px}
 .cat-scope{display:grid;gap:2px;margin:-2px 0 8px 10px;font-size:11.5px;line-height:1.5;color:var(--text3,#7a8580)}
 .oos-card{border:1px solid var(--amber);background:var(--amber-bg);border-radius:12px;padding:18px 20px;margin:8px 0;color:var(--text,#1f2d27);font-size:14px;line-height:1.7}
 .oos-card .oos-title{font-weight:700;color:var(--amber-dark);font-size:15px;display:flex;align-items:center;gap:6px;margin-bottom:6px}
@@ -6943,6 +6948,9 @@ const REVIEW_RULES = [
   {cat:'BRAND_TONE_CONSISTENCY', sub:'insurance_solicitation', sev:'high', act:'remove',
    re:/立即投保|趕快(?:買|投保)|快來投保|保費最(?:低|便宜)|理賠最快|保證理賠|不買(?:會)?後悔|限時(?:優惠|搶購)/,
    why:'衛教內容出現保險招攬或比較性用語，需經法遵確認，一般衛教文章不宜放入。'},
+  {cat:'BRAND_TONE_CONSISTENCY', sub:'insurance_product_content', sev:'medium', act:'confirm',
+   re:/保單條款|保險金|保額|保費|給付條件|投保年齡|一次金|分期金|保費豁免|保險給付/,
+   why:'內容包含保險商品資訊（給付、保額、投保條件），需經商品與法遵單位依商品文宣規範審查，並確認與保單條款一致。', extra:{verification_needed:'yes', verification_target:'與現行保單條款、商品說明書核對給付條件與金額。'}},
   {cat:'BRAND_TONE_CONSISTENCY', sub:'excessive_exclamation', sev:'low', act:'soften',
    re:/[!！]{2,}|[?？][!！]|[!！][?？]/,
    why:'連續驚嘆號或問驚號語氣浮誇，與品牌的專業語調不一致。'},
@@ -6985,7 +6993,9 @@ function ruleReview(text, docType){
   const cut = sn => sn.length <= 60 ? sn : sn.slice(0, 60);
   const add = (flag, r, extra) => {
     flag = (flag || '').trim(); const key = r.sub + '|' + flag;
-    if(!flag || seen.has(key) || findings.length >= 20) return; seen.add(key);
+    if(!flag || seen.has(key) || findings.length >= 25) return;
+    if(findings.filter(f => f.issue_subcategory === r.sub).length >= 3) return;   // 同一種問題最多列 3 條，避免洗版
+    seen.add(key);
     findings.push(Object.assign({passage_id:pidOf(flag), flagged_text:flag, issue_category:r.cat, issue_subcategory:r.sub,
       issue_explanation:r.why, severity:r.sev, verification_needed:'no', verification_target:null, time_sensitive:'no', recommended_action:r.act,
       uncertainty_note:'規則比對結果，未判斷上下文；請人工確認是否確實有問題。', suggested_revision:null}, r.extra||{}, extra||{}));
@@ -7027,12 +7037,18 @@ function ruleReview(text, docType){
 
   // 2 資料時效：引用 5 年以上的資料
   const nowY = new Date().getFullYear();
+  const allYears = [];
   sentences.forEach(sn => {
     const ys = [];
-    for(const m of sn.matchAll(/(?:民國)?(\d{2,3})\s*年/g)){ const y = +m[1] + 1911; if(+m[1] >= 80 && y <= nowY) ys.push(y); }
-    for(const m of sn.matchAll(/((?:19|20)\d{2})(?=\s*年|[-–~／\/])/g)){ const y = +m[1]; if(y <= nowY) ys.push(y); }
-    if(ys.length && Math.max(...ys) <= nowY - 5) add(cut(sn), {cat:'CURRENCY_TIMELINESS', sub:'possibly_outdated_year', sev:'low', act:'update',
-      why:'引用的資料年份距今 5 年以上，建議確認是否有較新一期的官方資料。'}, {verification_needed:'yes', time_sensitive:'yes', verification_target:'同一指標最新一期的官方數據與年份。'});
+    for(const m of sn.matchAll(/(?:民國)?(?<!\d)(\d{2,3})\s*年/g)){ const y = +m[1] + 1911; if(+m[1] >= 80 && y <= nowY) ys.push(y); }
+    for(const m of sn.matchAll(/((?:19|20)\d{2})(?=\s*年|[-–~／\/）)，,。;；]|\s*$)/g)){ const y = +m[1]; if(y <= nowY && y >= 1950) ys.push(y); }
+    if(!ys.length) return; allYears.push(...ys);
+    // 出處／研究引用看最早年份（一句列了多個來源時，舊的那個才需要確認）；一般敘述看最新年份
+    const cite = /資料來源|來源[:：]|研究|調查|報告|期刊|PLOS|Lancet|推估|評估/.test(sn);
+    const y = cite ? Math.min(...ys) : Math.max(...ys);
+    if(y <= nowY - 5) add(cut(sn), {cat:'CURRENCY_TIMELINESS', sub: cite ? 'cited_source_outdated' : 'possibly_outdated_year', sev:'low', act:'update',
+      why: cite ? `引用的研究或出處是 ${y} 年，距今 ${nowY - y} 年，建議確認是否有較新的資料，或在文中註明年份。` : '引用的資料年份距今 5 年以上，建議確認是否有較新一期的官方資料。'},
+      {verification_needed:'yes', time_sensitive:'yes', verification_target:'同一指標或主題最新一期的官方數據、研究與年份。'});
   });
 
   // 6 用詞與術語：英文縮寫、醫學術語第一次出現沒有說明（各最多提 3 個）
@@ -7070,11 +7086,29 @@ function ruleReview(text, docType){
       add(body[body.length - 1].slice(0, 40), {cat:'STRUCTURE_QA_LOGIC', sub:'missing_call_to_action', sev:'low', act:'add_context', why:'文章結尾沒有給讀者具體可做的行動建議，讀完不知道下一步。'});
   }
 
+  const nums = (text.match(/\d+(?:\.\d+)?\s*(?:%|％|倍|萬|人|成|歲|年)/g) || []).length;
+  const statSn = sentences.filter(sn => /\d+(?:\.\d+)?\s*(?:%|％|倍|萬人|人次|分之)/.test(sn));
+  const srcLines = (text.match(/資料來源|來源[:：]/g) || []).length;
+  const yrs = [...new Set(allYears)].sort((a,b) => a-b);
+  const cnt = c => findings.filter(f => f.issue_category === c).length;
+  const checklog = {
+    DATA_FACTUAL_ACCURACY: `掃描 ${nums} 個數字與比例，檢查年份與對象標示、百分比合理性`,
+    CURRENCY_TIMELINESS: yrs.length ? `找到 ${yrs.length} 個年份（${yrs[0]}～${yrs[yrs.length-1]}），檢查 5 年以上的資料與出處` : '沒有找到明確的年份',
+    SOURCE_EVIDENCE: `${statSn.length} 句含統計數字、${srcLines} 處「資料來源」標示；檢查數字是否有出處、「研究顯示」是否寫明來源`,
+    MEDICAL_INTERPRETATION: `比對 ${sentences.length} 句：保證／根治、食物療效、因果過度`,
+    RISK_COMMUNICATION_SCOPE: `比對 ${sentences.length} 句：最高級用語、自行停藥、一體適用`,
+    TERMINOLOGY_LANGUAGE: abbr.size ? `英文縮寫：${[...abbr].join('、')}；另比對 ${REVIEW_LEXICON.jargon.length} 個醫學術語` : `未出現英文縮寫；比對 ${REVIEW_LEXICON.jargon.length} 個醫學術語`,
+    CONTEXT_CONSISTENCY: paras.length >= 3 ? `以第一行「${paras[0].slice(0, 20)}」為標題，比對內文主題詞` : '段落太少，未比對標題',
+    STRUCTURE_QA_LOGIC: `共 ${paras.length} 段、最長段落 ${Math.max(0, ...paras.map(p => p.length))} 字；檢查段落長度、圖卡字數、結尾行動建議`,
+    BRAND_TONE_CONSISTENCY: `比對 ${sentences.length} 句：恐嚇語氣、保險招攬、保險商品資訊、網路用語、內部用語、驚嘆號`,
+  };
+  Object.keys(checklog).forEach(c => checklog[c] += cnt(c) ? `→ ${cnt(c)} 則意見` : '→ 規則未發現');
   const rank = {high:0, medium:1, low:2};
   findings.sort((a,b) => rank[a.severity] - rank[b.severity]).forEach((f,i) => f.finding_id = 'F'+(i+1));
   return {
     content_type: docType,
     review_mode: 'rules',
+    checklog,
     overall_status: findings.length ? 'needs_human_review' : 'no_actionable_issue_found',
     summary: findings.length ? `九大模組基本檢查找到 ${findings.length} 個值得確認的地方；這是規則比對，不判斷醫學內容是否正確。` : '九大模組基本檢查沒有找到常見問題；這是規則比對，不代表內容已確認正確。',
     findings,
@@ -7513,7 +7547,7 @@ function renderReviewResult(data, isDemo){
   result.innerHTML = `
     ${linkedLine}${demoLine}
     <div class="verdict ${none ? 'v-pass' : 'v-review'}">
-      <div class="verdict-title"><i class="ti ${none ? 'ti-circle-check' : 'ti-list-check'}"></i>${none ? '9 類檢核均未發現待確認項目' : `有 ${fs.length} 項需要你決定`}</div>
+      <div class="verdict-title"><i class="ti ${none ? 'ti-circle-check' : 'ti-list-check'}"></i>${none ? (data.review_mode === 'rules' ? '規則檢查未發現待確認項目（不代表內容已確認正確）' : '9 類檢核均未發現待確認項目') : `有 ${fs.length} 項需要你決定`}</div>
       <div class="verdict-reason">${esc(data.summary||'')}</div>
       ${none ? '' : `<div class="verdict-counts">
         <span class="vcount c-high"><i class="ti ti-alert-triangle" style="font-size:12px"></i>高 ${n('high')}</span>
@@ -7523,10 +7557,10 @@ function renderReviewResult(data, isDemo){
       </div>
       <div class="verdict-progress" id="review-progress"></div>`}
     </div>
-    ${none ? `<div class="rv-card"><div class="review-empty-ok">${esc(data.limitations || REVIEW_LIMITATION)}</div></div>` : `
+    ${none && data.review_mode !== 'rules' ? `<div class="rv-card"><div class="review-empty-ok">${esc(data.limitations || REVIEW_LIMITATION)}</div></div>` : `
     <div class="review-cols">
       <div class="rv-card">
-        <div class="rv-card-h"><i class="ti ti-file-text"></i>送審原文（點標示跳到意見）</div>
+        <div class="rv-card-h"><i class="ti ti-file-text"></i>${data.review_mode === 'rules' ? '讀取到的原文（點標示跳到意見）' : '送審原文（點標示跳到意見）'}</div>
         <div class="rv-src">${srcHTML}</div>
         <div class="rv-legend">
           <span><i class="sw" style="background:#FED7D7"></i>紅＝高</span>
@@ -7537,7 +7571,8 @@ function renderReviewResult(data, isDemo){
       </div>
       <div class="rv-card">
         <div class="rv-card-h"><i class="ti ti-list-check"></i>預審意見與你的決定</div>
-        ${buckets}
+        ${buckets || '<div class="subtle" style="padding:6px 2px 10px">規則比對沒有找到待確認項目。下方是九大模組實際檢查的範圍，請搭配人工判讀。</div>'}
+        ${data.checklog ? checklogHTML(data) : ''}
       </div>
     </div>`}
     ${reviewLinked ? '' : `<div class="detail-actions" style="margin-top:14px">
@@ -7546,6 +7581,10 @@ function renderReviewResult(data, isDemo){
   `;
   updateReviewProgress();
   renderAside('review');
+}
+function checklogHTML(data){
+  const all = REVIEW_BUCKETS.flatMap(b => b.cats);
+  return `<div class="checklog"><div class="checklog-h">九大模組檢核紀錄</div>${all.map(c => `<div class="cl-row"><b>${esc(CAT_LABEL[c])}</b><span>${esc(data.checklog[c] || '')}</span>${RULE_SCOPE[c] ? `<span class="cl-ai">需 AI 判斷：${esc(RULE_SCOPE[c].ai)}</span>` : ''}</div>`).join('')}</div>`;
 }
 function asideReviewHTML(){
   const d = lastReviewData;
