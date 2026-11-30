@@ -1817,10 +1817,10 @@ body{background:var(--bg);display:block;height:auto;min-height:100vh;overflow:au
                 </div>
                 <div class="attach-row">
                   <label class="attach-btn">
-                    <i class="ti ti-paperclip"></i>附加檔案（圖片／PDF）
-                    <input type="file" id="review-file" accept="image/png,image/jpeg,image/webp,image/gif,application/pdf" multiple hidden onchange="addReviewFiles(this.files); this.value='';">
+                    <i class="ti ti-paperclip"></i>附加檔案（圖片／PDF／Word）
+                    <input type="file" id="review-file" accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple hidden onchange="addReviewFiles(this.files); this.value='';">
                   </label>
-                  <span class="attach-hint">圖卡、商品DM 可上傳完稿圖片；文章、新聞稿可上傳 PDF。單檔上限 15MB。示範模式：PDF 讀文字、圖片依檔名對應示範圖卡；逐字分析需 API Key。</span>
+                  <span class="attach-hint">圖卡、商品DM 可上傳完稿圖片；文章、新聞稿可上傳 PDF。單檔上限 15MB。任何文字、PDF、Word 都會先做基本檢查；圖片需檔名對應示範圖卡，或待 AI 初審串接後支援。</span>
                   <div id="review-file-list" class="attach-list"></div>
                 </div>
                 <button class="primary" onclick="runReview()" style="margin-bottom:1.25rem"><i class="ti ti-shield-check"></i>執行 AI 預審</button>
@@ -1855,7 +1855,7 @@ let currentView = 'home';
 let reviewDocType = '健康文章';
 let reviewAttachments = [];   // {name,size,mediaType,kind:'image'|'pdf',data(base64),dataUrl}
 const REVIEW_FILE_MAX = 15 * 1024 * 1024;
-const REVIEW_FILE_TYPES = ['image/png','image/jpeg','image/webp','image/gif','application/pdf'];
+const REVIEW_FILE_TYPES = ['image/png','image/jpeg','image/webp','image/gif','application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
 let lastReviewData = null;   // 最近一次 AI 預審結果（供匯出檢核表）
 let lastReviewCtx = null;    // {content, docType, atts:[{name,kind}], isDemo, at:Date}
 let reviewLinked = false;        // v4：目前審閱頁的內容是否為「作品」送審帶入（決定是否顯示步驟條與作品操作）
@@ -6820,12 +6820,97 @@ async function pdfToText(base64){
   }
   return out.trim();
 }
+let _mammothLoading = null;
+function loadMammoth(){
+  if(window.mammoth) return Promise.resolve(window.mammoth);
+  return _mammothLoading = _mammothLoading || new Promise((res, rej) => {
+    const el = document.createElement('script');
+    el.src = 'https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js';
+    el.onload = () => res(window.mammoth); el.onerror = () => rej(new Error('Word 讀取元件載入失敗'));
+    document.head.appendChild(el);
+  });
+}
+async function docxToText(base64){
+  const lib = await loadMammoth();
+  const bin = atob(base64), buf = new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) buf[i] = bin.charCodeAt(i);
+  return ((await lib.extractRawText({arrayBuffer: buf.buffer})).value || '').trim();
+}
+
+/* ── 基本檢查（規則比對，非 AI）：任何文字都能跑；示範主題對不到時使用。
+   之後接上 AI 後端時，這層可保留當第一道初篩（AI 串接仍走 runReview 的 ai() 路徑，未更動）。 ── */
+const REVIEW_RULES = [
+  {re:/保證|百分之百|100%有效|絕對(?:有效|安全|不會)|根治|治癒|永不復發|完全(?:預防|治好|杜絕)|徹底(?:消除|治好)/, cat:'MEDICAL_INTERPRETATION', sub:'absolute_claim', sev:'high', act:'soften',
+   why:'用語過於絕對（保證、根治、治癒等），健康與醫療效果因人而異，可能超出可支持範圍，也可能涉及醫療廣告相關規範。'},
+  {re:/最有效|最好的|最佳|第一名|唯一(?:的)?(?:方法|選擇|解方)|首選/, cat:'RISK_COMMUNICATION_SCOPE', sub:'superlative_claim', sev:'medium', act:'soften',
+   why:'最高級或排他用語（最有效、唯一、首選）需要明確依據，否則容易誤導讀者。'},
+  {re:/(?:吃|喝|服用|補充)[^。！？\n]{0,10}(?:就能|就可以|即可|馬上)(?:預防|治療|降低|改善|消除|逆轉)/, cat:'MEDICAL_INTERPRETATION', sub:'food_efficacy_claim', sev:'medium', act:'soften',
+   why:'把單一食物或補充品與預防、治療效果直接連結，可能構成療效宣稱。'},
+  {re:/自行(?:停藥|減藥|加藥|調整藥量)|不(?:用|必|需)(?:看醫生|就醫|吃藥)|(?:取代|代替)(?:藥物|治療|就醫)/, cat:'RISK_COMMUNICATION_SCOPE', sub:'unsafe_medical_advice', sev:'high', act:'rewrite',
+   why:'可能讓讀者自行改變治療或延誤就醫，建議改為「請與醫師討論」。'},
+  {re:/致命|猝死|會死|可怕|恐怖|嚇人|毀了|後果不堪設想/, cat:'BRAND_TONE_CONSISTENCY', sub:'fear_based_tone', sev:'medium', act:'soften',
+   why:'恐嚇式用語不符合「專業、溫暖、值得信賴」的品牌語調，也可能不當引發焦慮。'},
+  {re:/立即投保|趕快(?:買|投保)|快來投保|保費最(?:低|便宜)|理賠最快|保證理賠|不買(?:會)?後悔|限時(?:優惠|搶購)/, cat:'BRAND_TONE_CONSISTENCY', sub:'insurance_solicitation', sev:'high', act:'remove',
+   why:'衛教內容出現保險招攬或比較性用語，需經法遵確認，一般衛教文章不宜放入。'},
+];
+const _SRC_HINT = /資料來源|來源[:：]|根據|依據|指出|調查|研究|統計|報告|年報|署|部|WHO|世界衛生組織|期刊|學會/;
+function ruleReview(text, docType){
+  const findings = [], seen = new Set();
+  const paras = text.split(/\n+/).map(x => x.trim()).filter(Boolean);
+  const pidOf = t => { const i = paras.findIndex(p => p.includes(t)); return 'P' + (i + 1 || 1); };
+  const cut = sn => sn.length <= 60 ? sn : sn.slice(0, 60);
+  const add = (flag, r, extra) => {
+    flag = flag.trim(); if(!flag || seen.has(flag) || findings.length >= 15) return; seen.add(flag);
+    findings.push(Object.assign({passage_id:pidOf(flag), flagged_text:flag, issue_category:r.cat, issue_subcategory:r.sub,
+      issue_explanation:r.why, severity:r.sev, verification_needed:'no', verification_target:null, time_sensitive:'no', recommended_action:r.act,
+      uncertainty_note:'規則比對結果，未判斷上下文；請人工確認是否確實有問題。', suggested_revision:null}, extra||{}));
+  };
+  // 以句子為單位標示，人工比較好判斷
+  const sentences = text.split(/(?<=[。！？!?；;\n])/).map(x => x.trim()).filter(Boolean);
+  REVIEW_RULES.forEach(r => sentences.forEach(sn => { const m = sn.match(r.re); if(m) add(sn.length <= 60 ? sn : m[0], r); }));
+  // 數字沒附來源：句子有百分比／倍數／人數，同句與前後句都沒有來源線索
+  sentences.forEach((sn, i) => {
+    if(!/\d+(?:\.\d+)?\s*(?:%|％|倍|萬人|人次|分之)/.test(sn)) return;
+    const ctx = [sentences[i-1]||'', sn, sentences[i+1]||''].join('');
+    if(_SRC_HINT.test(ctx)) return;
+    add(cut(sn), {cat:'SOURCE_EVIDENCE', sub:'statistic_without_source', sev:'medium', act:'confirm',
+      why:'這句有統計數字，但前後沒有看到出處與年份，讀者與審閱者無法查證。'}, {verification_needed:'yes', verification_target:'此數字的官方出處、發布單位與統計年份。'});
+  });
+  // 資料年份可能過舊（距今 5 年以上）
+  const nowY = new Date().getFullYear();
+  sentences.forEach(sn => {
+    const ys = [];
+    for(const m of sn.matchAll(/(?:民國)?(\d{2,3})\s*年/g)){ const y = +m[1] + 1911; if(+m[1] >= 80 && y <= nowY) ys.push(y); }
+    for(const m of sn.matchAll(/((?:19|20)\d{2})(?=\s*年|[-–~／\/])/g)){ const y = +m[1]; if(y <= nowY) ys.push(y); }
+    if(ys.length && Math.max(...ys) <= nowY - 5) add(cut(sn), {cat:'CURRENCY_TIMELINESS', sub:'possibly_outdated_year', sev:'low', act:'update',
+      why:'引用的資料年份距今 5 年以上，建議確認是否有較新一期的官方資料。'}, {verification_needed:'yes', time_sensitive:'yes', verification_target:'同一指標最新一期的官方數據與年份。'});
+  });
+  // 英文縮寫第一次出現沒有中文說明（最多提 3 個）
+  const abbr = new Set(), okAbbr = /^(?:AI|PDF|APP|QR|DNA|OK|COVID|WHO)$/;
+  for(const m of text.matchAll(/(?<![A-Za-z])[A-Z]{2,6}(?![A-Za-z])/g)){
+    const a = m[0]; if(abbr.has(a) || okAbbr.test(a) || abbr.size >= 3) continue; abbr.add(a);
+    if(/[（(]/.test(text.slice(Math.max(0, m.index - 8), m.index + a.length + 12))) continue;
+    const sn = sentences.find(x => x.includes(a)) || a;
+    add(sn.length <= 60 ? sn : a, {cat:'TERMINOLOGY_LANGUAGE', sub:'abbreviation_unexplained', sev:'low', act:'clarify',
+      why:`英文縮寫「${a}」第一次出現沒有中文說明，一般讀者可能看不懂。`});
+  }
+  const rank = {high:0, medium:1, low:2};
+  findings.sort((a,b) => rank[a.severity] - rank[b.severity]).forEach((f,i) => f.finding_id = 'F'+(i+1));
+  return {
+    content_type: docType,
+    overall_status: findings.length ? 'needs_human_review' : 'no_actionable_issue_found',
+    summary: findings.length ? `基本檢查找到 ${findings.length} 個用語或標示上值得確認的地方；這是規則比對，不判斷醫學內容是否正確。` : '基本檢查沒有找到常見的用語或標示問題；這是規則比對，不代表內容已確認正確。',
+    findings,
+    limitations: '基本檢查只比對常見的法遵用語、來源標示、資料年份與英文縮寫，不理解上下文，也不判斷醫學內容是否正確。完整初審需接上 AI 預審。'
+  };
+}
+
 async function demoAttachmentText(atts){
   const today = new Date(), ds = `${today.getFullYear()}/${String(today.getMonth()+1).padStart(2,'0')}/${String(today.getDate()).padStart(2,'0')}`;
-  const pdfs = atts.filter(a => a.kind === 'pdf'), imgs = atts.filter(a => a.kind === 'image');
+  const pdfs = atts.filter(a => a.kind === 'pdf' || a.kind === 'docx'), imgs = atts.filter(a => a.kind === 'image');
   let text = '', notes = [];
   for(const a of pdfs){
-    try{ const t = await pdfToText(a.data); if(t){ text += t + '\n'; notes.push(`已讀取「${a.name}」的文字`); } }catch(e){ notes.push(`「${a.name}」讀取失敗`); }
+    try{ const t = a.kind === 'docx' ? await docxToText(a.data) : await pdfToText(a.data); if(t){ text += t + '\n'; notes.push(`已讀取「${a.name}」的文字`); } }catch(e){ notes.push(`「${a.name}」讀取失敗`); }
   }
   if(text){
     // PDF 的主題：先看檔名，再看內文最常出現的示範主題名稱
@@ -6876,7 +6961,7 @@ async function runReview(){
       if(!r.text){
         result.innerHTML = demoGuideCard('示範模式讀不到這個附件的內容',
           `示範模式不做影像辨識，附件是用以下方式對應示範內容：<br/><br/>
-           ・<b>PDF</b>：讀出 PDF 裡的文字，再比對示範主題（掃描成圖片的 PDF 讀不到文字）<br/>
+           ・<b>PDF／Word</b>：讀出文字後做基本檢查（掃描成圖片的 PDF 讀不到文字）<br/>
            ・<b>圖片</b>：依<b>檔名</b>對應示範主題的圖卡，例如本平台匯出的圖卡 PNG，或檔名含主題名稱（如「乳癌.png」）<br/><br/>
            也可以直接把文字貼到上方輸入框。要逐字分析圖片或任意 PDF，請於右上角輸入 Anthropic API Key 後再執行。`);
         return;
@@ -6887,10 +6972,12 @@ async function runReview(){
     }else if(atts.length){
       attNote = '示範模式以輸入框文字為準，附件未納入分析。';
     }
-    const demo = pickDemoReview(reviewText, reviewDocType, (atts.length && !content) ? attTopic : (currentWork && currentWork.topic));
-    if(demo && attNote) demo.limitations = attNote + ' ' + (demo.limitations||'');
+    let demo = pickDemoReview(reviewText, reviewDocType, (atts.length && !content) ? attTopic : (currentWork && currentWork.topic));
+    let demoMode = true;
+    if(!demo || !demo.findings.length){ demo = ruleReview(reviewText, reviewDocType); demoMode = 'rules'; }   // 對不到示範內容：改跑基本檢查
+    if(attNote) demo.limitations = attNote + ' ' + (demo.limitations||'');
     if(demo){
-      renderReviewResult(demo, true);
+      renderReviewResult(demo, demoMode);
     }else{
       result.innerHTML = demoGuideCard('這段內容沒有對應的預審示範',
         `示範模式已建立各示範議題（例如代謝症候群、失智症預防、心肌梗塞、乳癌）的健康文章與健康圖卡預審，以及一則問題文案樣張。可改用：<br/><br/>
@@ -6905,7 +6992,11 @@ async function runReview(){
   if(totalMB > 25){ result.innerHTML = `<div class="empty-hint">⚠ 附件總大小約 ${totalMB.toFixed(1)}MB，超過 25MB 上限，請移除部分檔案再試</div>`; return; }
 
   try{
-    const body = content || `（見所附 ${atts.length} 個檔案，請以檔案的實際版面內容為準）`;
+    // Word 不能直接送 AI：先轉成文字併入待審內容（AI 串接路徑其餘不變）
+    let docxText = '';
+    for(const a of atts.filter(x => x.kind === 'docx')) docxText += `\n【${a.name}】\n` + await docxToText(a.data);
+    atts.splice(0, atts.length, ...atts.filter(x => x.kind !== 'docx'));
+    const body = (content + docxText).trim() || `（見所附 ${atts.length} 個檔案，請以檔案的實際版面內容為準）`;
     const userMsg = `文件類型：${reviewDocType}\n本類型審閱重點：${docFocusText(reviewDocType)}\n附件：${atts.length ? atts.map(a=>a.kind==='pdf'?'PDF':'圖片').join('、') : '無'}\n\n待審內容：\n${body}`;
     const data = parseAI(await ai(getSysPrompt('review'), userMsg, atts));
     if(data.error){ result.innerHTML = `<div class="empty-hint">${esc(data.error)}</div>`; return; }
@@ -7199,7 +7290,9 @@ function renderReviewResult(data, isDemo){
 
   const linkedLine = reviewLinked && currentWork
     ? `<div class="compliance-note" style="margin:14px 0 12px"><i class="ti ti-file-pencil" style="font-size:14px;margin-top:1px"></i><span>預審對象：作品「${esc(currentWork.topic)}」${esc(currentWork.draft.type)} v${currentWork.version}・第 ${round} 輪預審。<a href="#" onclick="unlinkReview();return false;">改為手動貼上其他內容</a></span></div>` : '';
-  const demoLine = isDemo
+  const demoLine = isDemo === 'rules'
+    ? `<div class="compliance-note" style="margin:0 0 12px"><i class="ti ti-list-check" style="font-size:14px;margin-top:1px"></i><span>基本檢查結果：用規則比對常見的法遵用語、來源標示、資料年份與縮寫，不是 AI 審閱，也不判斷醫學內容是否正確。完整 AI 初審將於串接後啟用。</span></div>`
+    : isDemo
     ? `<div class="compliance-note" style="margin:0 0 12px"><i class="ti ti-flask" style="font-size:14px;margin-top:1px"></i><span>示範結果：依內建範例逐字比對送審內容產生；輸入 API Key 即為真實 AI 預審。</span></div>` : '';
 
   result.innerHTML = `
@@ -7398,14 +7491,14 @@ function setReviewDocTypeByValue(v){
 }
 function addReviewFiles(fileList){
   Array.from(fileList||[]).forEach(f=>{
-    if(!REVIEW_FILE_TYPES.includes(f.type)){ alert(`不支援的檔案格式：${f.name}\n僅接受 PNG／JPEG／WebP／GIF／PDF`); return; }
+    if(!REVIEW_FILE_TYPES.includes(f.type) && !/\.docx$/i.test(f.name)){ alert(`不支援的檔案格式：${f.name}\n僅接受 PNG／JPEG／WebP／GIF／PDF／Word（.docx）`); return; }
     if(f.size > REVIEW_FILE_MAX){ alert(`檔案過大：${f.name}（${(f.size/1048576).toFixed(1)}MB）\n單檔上限 15MB`); return; }
     const reader = new FileReader();
     reader.onload = e=>{
       const dataUrl = String(e.target.result || '');
       reviewAttachments.push({
         name:f.name, size:f.size, mediaType:f.type,
-        kind: f.type==='application/pdf' ? 'pdf' : 'image',
+        kind: f.type==='application/pdf' ? 'pdf' : (/\.docx$/i.test(f.name) || f.type==='application/vnd.openxmlformats-officedocument.wordprocessingml.document') ? 'docx' : 'image',
         data: dataUrl.split(',')[1] || '', dataUrl
       });
       renderReviewFileList();
@@ -7418,7 +7511,7 @@ function renderReviewFileList(){
   const el = document.getElementById('review-file-list');
   el.innerHTML = reviewAttachments.map((a,i)=>`
     <div class="attach-item">
-      ${a.kind==='image' ? `<img class="attach-thumb" src="${a.dataUrl}" alt="">` : `<i class="ti ti-file-type-pdf"></i>`}
+      ${a.kind==='image' ? `<img class="attach-thumb" src="${a.dataUrl}" alt="">` : a.kind==='docx' ? `<i class="ti ti-file-type-docx"></i>` : `<i class="ti ti-file-type-pdf"></i>`}
       <span class="att-name">${esc(a.name)}</span>
       <span class="att-size">${(a.size/1048576).toFixed(1)}MB</span>
       <button class="att-x" title="移除" onclick="removeReviewFile(${i})">✕</button>
