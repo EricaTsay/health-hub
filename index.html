@@ -6975,7 +6975,7 @@ const _SRC_HINT = /資料來源|來源[:：]|根據|依據|指出|調查|研究|
 
 /* 九大模組各自「規則能查什麼／需要 AI 判斷什麼」，結果頁的九類總覽會顯示 */
 const RULE_SCOPE = {
-  DATA_FACTUAL_ACCURACY:   {rule:'比例沒寫年份或對象、百分比超過 100%', ai:'數字本身是否正確'},
+  DATA_FACTUAL_ACCURACY:   {rule:'比例沒寫年份或對象、百分比超過 100%、與平台主題官方數據不符', ai:'平台主題以外的數字是否正確'},
   CURRENCY_TIMELINESS:     {rule:'5 年以上的舊資料、沒寫年份的「今年／最新研究」', ai:'是否已有新版資料'},
   SOURCE_EVIDENCE:         {rule:'數字沒附來源、「研究顯示」沒寫出處、圖卡沒有資料來源', ai:'來源是否支持這個說法'},
   MEDICAL_INTERPRETATION:  {rule:'保證／根治、食物療效、因果說太滿', ai:'醫學上是否正確'},
@@ -7134,6 +7134,72 @@ async function ocrImage(dataUrl, onProgress){
   return (r.data.text || '').replace(/([一-鿿，。、！？：；（）「」])[ \t]+(?=[一-鿿，。、！？：；（）「」])/g, '$1').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/* ── 官方數據核對（不需 API）：文件提到平台主題時，拿文中的比例去比對該主題已查證的官方數據。
+   只比「同一族群」（例如同為 65 歲以上）的比例；差距超過 25% 才提出，並註明平台資料的出處。 ── */
+function _pctOf(s){
+  let m;
+  if((m = s.match(/每\s*(\d+(?:\.\d+)?)\s*(?:人|位|名)[^，。]{0,4}?(?:就)?(?:有|中有)\s*(\d+)\s*(?:人|位|名)/))) return +m[2] / +m[1] * 100;
+  if((m = s.match(/(\d+(?:\.\d+)?)\s*(?:%|％)/))) return +m[1];
+  if((m = s.match(/(?:約|近|逾|超過|將近)?\s*([一二三四五六七八九\d])\s*成(?![功為長立年人])/))) return ('一二三四五六七八九'.indexOf(m[1]) + 1 || +m[1]) * 10;
+  return null;
+}
+const _popLabel = p => p.endsWith('+') ? p.replace('+', ' 歲以上') : p.replace('-', '–') + ' 歲';
+function _popOf(s){
+  let m;
+  if((m = s.match(/(\d{2,3})\s*[-–~～至到]\s*(\d{2,3})\s*歲/))) return m[1] + '-' + m[2];
+  if((m = s.match(/(\d{2,3})\s*歲(?:以上|及以上|\+)/))) return m[1] + '+';
+  return null;
+}
+// 從主題資料抽出「族群＋比例」的事實：一段描述裡可能有好幾組（65歲以上7.99%、90歲以上29.45%…）
+function _factsOfTopic(name){
+  const c = DEMO_COLLECT[name]; if(!c) return [];
+  const facts = [];
+  (c.objective_data || []).forEach(o => {
+    const src = o.source ? (o.source.name || '') : '';
+    const desc = String(o.desc || '');
+    const re = /((\d{2,3})\s*[-–~～至到]\s*(\d{2,3})\s*歲|(\d{2,3})\s*歲(?:以上|及以上))[^，。；%％\d]{0,12}?(?:達|為|約|近|逾)?\s*(\d+(?:\.\d+)?)\s*(?:%|％)|((\d{2,3})\s*歲(?:以上|及以上))[^，。；]{0,6}?近\s*([一二三四五六七八九])\s*成/g;
+    let m;
+    while((m = re.exec(desc))){
+      if(m[5]){ const pop = m[2] ? m[2] + '-' + m[3] : m[4] + '+'; facts.push({topic:name, pop, val:+m[5], text:m[0], src, year:(desc.match(/(20\d{2})年/)||[])[1]}); }
+      else if(m[8]){ facts.push({topic:name, pop:m[7] + '+', val:('一二三四五六七八九'.indexOf(m[8]) + 1) * 10, text:m[0], src}); }
+    }
+  });
+  return facts;
+}
+// 文中提到哪些平台主題（正式名稱或別名，2 字以上）
+function _topicsInText(text){
+  const all = [...DEMO_BASE_TOPICS, ...(window.DEMO_TOPIC_INDEX || [])], hit = new Map();
+  all.forEach(t => [t.name, ...(t.aliases || [])].forEach(w => {
+    if(!w || w.length < 2) return; const n = text.split(w).length - 1;
+    if(n) hit.set(t.name, (hit.get(t.name) || 0) + n * w.length);
+  }));
+  return [...hit.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(x => x[0]);
+}
+async function factCheckFindings(text){
+  const topics = _topicsInText(text); if(!topics.length) return {findings:[], checked:0, topics:[]};
+  for(const t of topics) await ensureDemoTopic(t);
+  const facts = topics.flatMap(_factsOfTopic);
+  const out = []; let checked = 0;
+  const sentences = text.split(/(?<=[。！？!?；;\n])/).map(x => x.trim()).filter(Boolean);
+  sentences.forEach(sn => {
+    const val = _pctOf(sn), pop = _popOf(sn); if(val === null || !pop) return;
+    const same = facts.filter(f => f.pop === pop); if(!same.length) return;
+    checked++;
+    if(same.some(f => Math.abs(f.val - val) / f.val <= 0.25)) return;   // 與官方數據相符
+    const ref = same[0], other = facts.find(f => f.pop !== pop && Math.abs(f.val - val) / f.val <= 0.15);
+    const per = ref.val > 0 ? Math.round(100 / ref.val) : null;
+    out.push({
+      passage_id:'P1', flagged_text: sn.length <= 60 ? sn : sn.slice(0, 60),
+      issue_category:'DATA_FACTUAL_ACCURACY', issue_subcategory:'mismatch_with_platform_data', severity:'high',
+      issue_explanation:`文中「${_popLabel(pop)}」的比例約 ${val.toFixed(1).replace(/\.0$/, '')}%，與平台「${ref.topic}」主題已查證的官方數據不符：${ref.text}${ref.src ? `（${ref.src}${ref.year ? '，' + ref.year + ' 年' : ''}）` : ''}。` + (other ? `這個數字較接近「${_popLabel(other.pop)}」族群的 ${other.val}%，可能是年齡層張冠李戴。` : ''),
+      verification_needed:'yes', verification_target:`${ref.topic}：${_popLabel(pop)}族群的最新官方比例與出處。`, time_sensitive:'yes', recommended_action:'update',
+      uncertainty_note:'依平台主題資料自動比對；平台資料有查證日期，發布前請以官方最新公布數字為準。',
+      suggested_revision: per ? `${_popLabel(pop)}約 ${ref.val}%（約每 ${per} 人有 1 人）` : null
+    });
+  });
+  return {findings:out, checked, topics};
+}
+
 async function demoAttachmentText(atts){
   const today = new Date(), ds = `${today.getFullYear()}/${String(today.getMonth()+1).padStart(2,'0')}/${String(today.getDate()).padStart(2,'0')}`;
   const pdfs = atts.filter(a => a.kind === 'pdf' || a.kind === 'docx'), imgs = atts.filter(a => a.kind === 'image');
@@ -7222,7 +7288,21 @@ async function runReview(){
     }
     let demo = pickDemoReview(reviewText, reviewDocType, (atts.length && !content) ? attTopic : (currentWork && currentWork.topic));
     let demoMode = true;
-    if(!demo || !demo.findings.length){ demo = ruleReview(reviewText, reviewDocType); demoMode = 'rules'; }   // 對不到示範內容：改跑基本檢查
+    if(!demo || !demo.findings.length){
+      demo = ruleReview(reviewText, reviewDocType); demoMode = 'rules';
+      // 官方數據核對：文中比例與平台主題已查證數據不符時，列為高優先意見
+      try{
+        const fc = await factCheckFindings(reviewText);
+        if(fc.findings.length){
+          const seenF = new Set(demo.findings.map(f => f.flagged_text));
+          demo.findings = [...fc.findings.filter(f => !seenF.has(f.flagged_text)), ...demo.findings.filter(f => !(f.issue_subcategory === 'proportion_needs_period_context' && fc.findings.some(x => x.flagged_text === f.flagged_text)))];
+          demo.findings.forEach((f, i) => f.finding_id = 'F' + (i + 1));
+          demo.overall_status = 'needs_human_review';
+          demo.summary = `基本檢查找到 ${demo.findings.length} 個值得確認的地方，其中 ${fc.findings.length} 個數據與平台官方資料不符；這是規則與資料比對，不判斷醫學內容是否正確。`;
+        }
+        if(demo.checklog && fc.topics.length) demo.checklog.DATA_FACTUAL_ACCURACY += `；並以「${fc.topics.join('、')}」主題的官方數據核對 ${fc.checked} 個比例`;
+      }catch(e){ console.warn('factCheck', e); }
+    }   // 對不到示範內容：改跑基本檢查
     if(attNote) demo.limitations = attNote + ' ' + (demo.limitations||'');
     if(demo){
       renderReviewResult(demo, demoMode);
