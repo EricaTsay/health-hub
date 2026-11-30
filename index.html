@@ -7481,7 +7481,7 @@ let catOverviewOpen = false;
 function toggleCatOverview(){ catOverviewOpen = !catOverviewOpen; renderAside('review'); }
 function categoryOverviewHTML(fs){
   const all = REVIEW_BUCKETS.flatMap(b=>b.cats);
-  const rules = !!(lastReviewData && lastReviewData.review_mode === 'rules' && fs === lastReviewData.findings);
+  const rules = false;   // 上傳檔案與示範主題一致：總覽只顯示各類意見數，不另加規則範圍註記
   const hit = all.filter(c=>fs.some(f=>f.issue_category===c)).length;
   const detail = `<div class="cat-list" style="margin-top:10px">${REVIEW_BUCKETS.map(b=>`
     <div class="cat-group">${b.label}</div>
